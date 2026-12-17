@@ -18,12 +18,13 @@ export async function GET(request: NextRequest) {
     searchParams.get('month') ||
     `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
-  const [, mo] = month.split('-');
+  const [yr, mo] = month.split('-');
   const m = parseInt(mo);
   const firstDayPattern = `${m}/1`;
 
   try {
-    const rows = await getShiftSheetData(SHEET_NAME);
+    // 【社員】シートは年ごとのシフト表にあるので、見たい月の年のファイルを読む
+    const rows = await getShiftSheetData(SHEET_NAME, parseInt(yr));
 
     if (rows.length < 4) {
       return NextResponse.json({ staff: [], dates: [], cells: {} });

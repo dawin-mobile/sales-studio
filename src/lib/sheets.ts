@@ -96,18 +96,38 @@ export async function getSheetDataCached(range: string): Promise<string[][]> {
   return promise;
 }
 
-export async function getShiftSheetData(sheetName: string): Promise<string[][]> {
-  const sheets = await getSheetsClient();
-  const spreadsheetId = process.env.SHIFT_SPREADSHEET_ID;
+// シフト表は年ごとに別のスプレッドシート（売上管理表26年・売上管理表27年…）。
+// 年ごとのIDは SHIFT_SPREADSHEET_ID_2027 のように年をつけた環境変数で設定する。
+// その年の設定がなければ SHIFT_SPREADSHEET_ID（売上管理表26年）を使う。
+function getShiftSpreadsheetId(year: number): string {
+  const spreadsheetId = process.env[`SHIFT_SPREADSHEET_ID_${year}`] || process.env.SHIFT_SPREADSHEET_ID;
   if (!spreadsheetId) {
     console.error('[sheets] SHIFT_SPREADSHEET_ID が設定されていません');
     throw new Error('SHIFT_SPREADSHEET_ID が設定されていません');
   }
+  return spreadsheetId;
+}
+
+// 日本時間の今年（サーバーはUTCなので、元日の0〜9時に前の年にならないようにする）
+function currentJstYear(): number {
+  return new Date(Date.now() + 9 * 60 * 60 * 1000).getUTCFullYear();
+}
+
+// year: どの年のシフト表を読むか（省略時は今年）
+export async function getShiftSheetData(sheetName: string, year: number = currentJstYear()): Promise<string[][]> {
+  const sheets = await getSheetsClient();
   const res = await sheets.spreadsheets.values.get({
-    spreadsheetId,
+    spreadsheetId: getShiftSpreadsheetId(year),
     range: sheetName,
   });
   return (res.data.values || []) as string[][];
+}
+
+// スプレッドシートの全シート名を返す
+async function getSheetTitles(spreadsheetId: string): Promise<string[]> {
+  const sheets = await getSheetsClient();
+  const res = await sheets.spreadsheets.get({ spreadsheetId, fields: 'sheets.properties.title' });
+  return (res.data.sheets ?? []).map((s) => s.properties?.title ?? '');
 }
 
 // 稼働カード用: 月ごとの東京・福岡シフトシートをまとめて取得する。
@@ -131,15 +151,14 @@ function buildShiftSheetName(month: string, region: '東京' | '福岡'): string
 
 async function fetchShiftMonth(month: string): Promise<ShiftMonthData> {
   const sheets = await getSheetsClient();
-  const spreadsheetId = process.env.SHIFT_SPREADSHEET_ID;
-  if (!spreadsheetId) {
-    console.error('[sheets] SHIFT_SPREADSHEET_ID が設定されていません');
-    throw new Error('SHIFT_SPREADSHEET_ID が設定されていません');
-  }
+  const year = parseInt(month.split('-')[0]);
+  const spreadsheetId = getShiftSpreadsheetId(year);
 
   // 実際に使う列だけに絞る（東京はT列まで、福岡はL列まで）
-  const tokyoRange = `${buildShiftSheetName(month, '東京')}!A:T`;
-  const fukuokaRange = `${buildShiftSheetName(month, '福岡')}!A:L`;
+  const tokyoName = buildShiftSheetName(month, '東京');
+  const fukuokaName = buildShiftSheetName(month, '福岡');
+  const tokyoRange = `'${tokyoName}'!A:T`;
+  const fukuokaRange = `'${fukuokaName}'!A:L`;
 
   try {
     const res = await sheets.spreadsheets.values.batchGet({
@@ -152,11 +171,15 @@ async function fetchShiftMonth(month: string): Promise<ShiftMonthData> {
       fukuoka: (fukuoka?.values ?? []) as string[][],
     };
   } catch (e) {
-    // 片方のシートが存在しない月などは batchGet 全体が失敗するため、個別取得に切り替える
+    // 片方のシートが存在しない月などは batchGet 全体が失敗するため、個別取得に切り替える。
+    // シート名の最後に空白が入っている（「27年1月【福岡】 」など）こともあるので、
+    // 空白を除いて同じ名前のシートがあれば、そちらを読む。
     console.error('[sheets] シフトシートのbatchGetに失敗。個別取得で続行します:', e);
+    const titles = await getSheetTitles(spreadsheetId).catch(() => [] as string[]);
+    const actual = (name: string) => titles.find((t) => t.trim() === name) ?? name;
     const [tokyo, fukuoka] = await Promise.all([
-      getShiftSheetData(tokyoRange).catch(() => [] as string[][]),
-      getShiftSheetData(fukuokaRange).catch(() => [] as string[][]),
+      getShiftSheetData(`'${actual(tokyoName)}'!A:T`, year).catch(() => [] as string[][]),
+      getShiftSheetData(`'${actual(fukuokaName)}'!A:L`, year).catch(() => [] as string[][]),
     ]);
     return { tokyo, fukuoka };
   }
@@ -197,14 +220,11 @@ function isOrangeBackground(color: { red?: number | null; green?: number | null;
 // 値取得（values.get）が主系で、書式取得（spreadsheets.get）はベストエフォート。
 // 書式取得に失敗しても値は必ず返す。
 export async function getShiftSheetDataWithHolidays(
-  sheetName: string
+  sheetName: string,
+  year: number = currentJstYear()
 ): Promise<{ values: string[][]; holidayDates: Set<string> }> {
   const sheets = await getSheetsClient();
-  const spreadsheetId = process.env.SHIFT_SPREADSHEET_ID;
-  if (!spreadsheetId) {
-    console.error('[sheets] SHIFT_SPREADSHEET_ID が設定されていません');
-    throw new Error('SHIFT_SPREADSHEET_ID が設定されていません');
-  }
+  const spreadsheetId = getShiftSpreadsheetId(year);
 
   // ① 値取得（従来と同じ方法。シートがなければ空配列）
   const valRes = await sheets.spreadsheets.values.get({
